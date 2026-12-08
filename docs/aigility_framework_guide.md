@@ -75,8 +75,9 @@ pip install "aigility[rerank-dashscope]"     # DashScope Rerank
 用户明确请求功能但缺失 extra 时，SDK 会在功能首次使用处抛出包含
 精确 `pip install "aigility[...]"` 提示的 `ImportError`；基础导入不会输出日志或警告。
 显式启用 Memory Provider、Rerank 或文档解析时，缺少依赖或必需配置会立即
-报错，不会静默降级。文档摄取支持 `.docx`、`.xlsx` 和 `.csv`，不支持旧
-`.doc` 与 `.xls`；请在导入前转换为新格式。
+报错，不会静默降级。文档摄取支持 `.docx`、`.xlsx`、`.csv`，以及旧版
+`.doc` 与 `.xls`。旧版文件需要本机可执行的 LibreOffice（`soffice`），
+转换失败时直接报错，不会静默降级。
 
 #### 完整功能安装
 
