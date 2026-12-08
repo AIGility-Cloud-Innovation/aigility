@@ -54,12 +54,12 @@ jobs:
       - name: Install source and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+          python -m pip install -e ".[dev]" qdrant-client
 
       - name: Run core tests without optional integrations
         run: >-
           python -m pytest
-          -m "not integration and not optional_timem and not optional_dashscope and not optional_doc_pdf and not optional_doc_word and not optional_doc_excel and not optional_doc_markdown and not optional_rag"
+          -m "not integration and not optional_timem and not optional_dashscope and not optional_doc_pdf and not optional_doc_word and not optional_doc_excel and not optional_doc_markdown and not optional_rag and not optional_libreoffice"
 
   core-artifact:
     name: Core wheel / Python ${{ matrix.python-version }}
@@ -68,7 +68,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.11", "3.13"]
+        python-version: ["3.11", "3.13"]
 
     steps:
       - name: Checkout repository
@@ -179,7 +179,7 @@ jobs:
       matrix:
         include:
           - release: floor
-            python-version: "3.9"
+            python-version: "3.11"
             dependency: "timem-ai==0.4.0"
           - release: latest
             python-version: "3.13"
@@ -229,13 +229,13 @@ jobs:
         include:
           - capability: embedding
             release: floor
-            python-version: "3.9"
+            python-version: "3.11"
             extra: embedding-dashscope
             constraint: dashscope==1.16.0
             test-node: tests/test_dashscope_contract.py::test_embedding_dashscope_extra_initializes_the_public_factory_boundary
           - capability: rerank
             release: floor
-            python-version: "3.9"
+            python-version: "3.11"
             extra: rerank-dashscope
             constraint: dashscope==1.16.0
             test-node: tests/test_dashscope_contract.py::test_rerank_dashscope_extra_initializes_the_public_factory_boundary

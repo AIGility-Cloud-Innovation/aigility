@@ -5,13 +5,11 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
-## [2.1.3] - 2026-12-08
+## [2.1.2] - 2026-12-08
 
 ### 新增
 
 - 文档摄取支持旧版 `.doc` 与 `.xls`。文件先由 LibreOffice 转成 `.docx` / `.xlsx`，再走现有解析器。未安装 LibreOffice 时直接报错，不会变成空文档。
-
-## [2.1.2] - 2026-11-17
 
 ### 修复
 

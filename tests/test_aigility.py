@@ -5,6 +5,7 @@ AIGility 模块单元测试
 """
 
 import pytest
+import re
 import sys
 import os
 
@@ -21,10 +22,16 @@ class TestAIGilityImport:
         assert aigility is not None
 
     def test_import_version(self):
-        """测试版本号"""
+        """测试版本号与项目声明一致。"""
         import aigility
-        assert hasattr(aigility, '__version__')
-        assert aigility.__version__ == '2.1.1'
+        project_file = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "pyproject.toml",
+        )
+        project_text = open(project_file, encoding="utf-8").read()
+        declared = re.search(r'(?m)^version\s*=\s*"([^"]+)"', project_text)
+        assert declared is not None
+        assert aigility.__version__ == declared.group(1)
 
     def test_import_rag_module(self):
         """测试导入 RAG 模块"""
