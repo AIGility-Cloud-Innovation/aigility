@@ -379,23 +379,6 @@ def test_text_splitter_reports_missing_rag_extra_at_first_use(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("extension", "replacement"), [(".xls", ".xlsx"), (".doc", ".docx")]
-)
-def test_legacy_document_formats_are_explicitly_unsupported(
-    tmp_path: Path,
-    extension: str,
-    replacement: str,
-):
-    from aigility.rag import IngestionConfig, IngestionManager
-
-    path = tmp_path / f"legacy{extension}"
-    path.write_bytes(b"placeholder")
-
-    with pytest.raises(ValueError, match=rf"convert it to \{replacement}"):
-        IngestionManager(IngestionConfig()).load_file(str(path))
-
-
-@pytest.mark.parametrize(
     "missing_name", ["internal_dependency", "installed_optional.internal"]
 )
 def test_optional_import_preserves_dependency_internal_import_errors(

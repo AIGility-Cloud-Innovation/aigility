@@ -7,11 +7,13 @@
 2. Excel: 借鉴 RAGFlow 将行数据序列化为 "键:值" 格式，保留语义。
 3. Docx: 区分处理文本段落与表格，防止表格内容错乱。
 4. Markdown: 支持基于 AST 的智能切分，保持标题-内容关联性。
+5. 旧版 DOC/XLS: 用 LibreOffice 转成 DOCX/XLSX 后再走现有解析。
 """
 
 import os
 import re
 import logging
+import tempfile
 from typing import List, Dict, Any, Optional
 from hashlib import md5
 
@@ -19,6 +21,7 @@ from langchain_core.documents import Document
 
 from .._optional import MissingOptionalDependencyError, import_optional
 from .config import IngestionConfig
+from .office_convert import convert_legacy_office
 
 class IngestionManager:
     """通用文档解析与切分管理器"""
@@ -102,11 +105,10 @@ class IngestionManager:
             texts = self._parse_docx_struct(file_path)
         elif ext in [".txt", ".md"]:
             texts = self._parse_txt(file_path)
-        elif ext in [".xls", ".doc"]:
-            raise ValueError(
-                f"Legacy file type {ext} is not supported; convert it to "
-                f"{'.xlsx' if ext == '.xls' else '.docx'} first."
-            )
+        elif ext == ".doc":
+            texts = self._parse_converted_office(file_path, ".docx")
+        elif ext == ".xls":
+            texts = self._parse_converted_office(file_path, ".xlsx")
         else:
             raise ValueError(f"Unsupported file type: {ext}")
 
@@ -241,6 +243,14 @@ class IngestionManager:
             docs.append("\n".join(batch))
 
         return docs
+
+    def _parse_converted_office(self, file_path: str, target_ext: str) -> List[str]:
+        """把旧版 Office 文件转成 Open XML 后交给现有解析器。"""
+        with tempfile.TemporaryDirectory(prefix="aigility-office-") as out_dir:
+            converted = convert_legacy_office(file_path, target_ext, out_dir)
+            if target_ext == ".docx":
+                return self._parse_docx_struct(converted)
+            return self._parse_excel_semantic(converted, target_ext)
 
     def _parse_docx_struct(self, file_path: str) -> List[str]:
         """
