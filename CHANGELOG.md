@@ -5,6 +5,13 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [2.1.4] - 2026-12-10
+
+### 修复
+
+- 扫描页识别在创建引擎前关闭图优化和 MKLDNN。PaddleOCR 2.10 会强制打开图优化，无 AVX-512 的 CPU 会在该步骤收到非法指令并退出进程。
+- 没有文字层的 PDF 页默认识别。调用方把 `ocr_scanned_pages` 设为 false 时仍可关闭。
+
 ## [2.1.3] - 2026-12-09
 
 ### 新增
