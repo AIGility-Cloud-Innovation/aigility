@@ -33,6 +33,7 @@ class IngestionManager:
         self._ast_checked = False
 
         self.duplicate_cache: Dict[str, set] = {}
+        self.ocr_scanned_pages = False
 
     @property
     def splitter(self):
@@ -109,6 +110,10 @@ class IngestionManager:
             texts = self._parse_converted_office(file_path, ".docx")
         elif ext == ".xls":
             texts = self._parse_converted_office(file_path, ".xlsx")
+        elif ext == ".pptx":
+            texts = self._parse_pptx_struct(file_path)
+        elif ext == ".ppt":
+            texts = self._parse_converted_office(file_path, ".pptx")
         else:
             raise ValueError(f"Unsupported file type: {ext}")
 
@@ -170,6 +175,8 @@ class IngestionManager:
                 
                 # 2. 提取文本
                 text = page.extract_text()
+                if (not text or not text.strip()) and self.ocr_scanned_pages:
+                    text = self._ocr_pdf_page(page)
                 if text:
                     # 【关键优化】移除页码标记（常见格式）
                     # 格式: "第 X 页", "Page X", "- X -", "X / Y" 等
@@ -250,6 +257,8 @@ class IngestionManager:
             converted = convert_legacy_office(file_path, target_ext, out_dir)
             if target_ext == ".docx":
                 return self._parse_docx_struct(converted)
+            if target_ext == ".pptx":
+                return self._parse_pptx_struct(converted)
             return self._parse_excel_semantic(converted, target_ext)
 
     def _parse_docx_struct(self, file_path: str) -> List[str]:
@@ -396,6 +405,106 @@ class IngestionManager:
         with open(file_path, 'r', encoding='utf-8') as f:
             return [f.read()]
 
+    def _parse_pptx_struct(self, file_path: str) -> List[str]:
+        """按幻灯片读取文字、表格和讲者备注。图片里的字不识别。"""
+        pptx = import_optional(
+            "pptx",
+            feature="PowerPoint parsing",
+            extra="doc-ppt",
+            dependency="python-pptx",
+        )
+        presentation = pptx.Presentation(file_path)
+        pages: List[str] = []
+        for index, slide in enumerate(presentation.slides, start=1):
+            blocks = self._pptx_shape_blocks(slide.shapes)
+            notes = ""
+            if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+                notes = (slide.notes_slide.notes_text_frame.text or "").strip()
+            if notes:
+                blocks.append(f"备注：{notes}")
+            body = "\n".join(part for part in blocks if part.strip())
+            if not body.strip():
+                continue
+            pages.append(f"## 第 {index} 页\n{body}")
+        return pages
+
+    def _pptx_shape_blocks(self, shapes) -> List[str]:
+        ordered = sorted(shapes, key=lambda shape: (int(getattr(shape, "top", 0) or 0), int(getattr(shape, "left", 0) or 0)))
+        blocks: List[str] = []
+        for shape in ordered:
+            if getattr(shape, "shape_type", None) is not None and int(shape.shape_type) == 6 and hasattr(shape, "shapes"):
+                blocks.extend(self._pptx_shape_blocks(shape.shapes))
+                continue
+            if getattr(shape, "has_table", False):
+                rows = []
+                for row in shape.table.rows:
+                    cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
+                    rows.append("| " + " | ".join(cells) + " |")
+                if rows:
+                    blocks.append("\n".join(rows))
+                continue
+            if getattr(shape, "has_text_frame", False):
+                lines = [paragraph.text.strip() for paragraph in shape.text_frame.paragraphs]
+                text = "\n".join(line for line in lines if line)
+                if text:
+                    blocks.append(text)
+        return blocks
+
+    def _ocr_pdf_page(self, page) -> str:
+        """没有文字层的 PDF 页才渲染成图片再识别。"""
+        image = page.to_image(resolution=150).original
+        array = image if not hasattr(image, "convert") else __import__("numpy").asarray(image.convert("RGB"))
+        engine = self._paddle_ocr_engine()
+        result = engine.ocr(array, cls=True)
+        lines: List[str] = []
+        for block in result or []:
+            for item in block or []:
+                if not item or len(item) < 2 or not item[1]:
+                    continue
+                text = str(item[1][0]).strip()
+                confidence = float(item[1][1]) if len(item[1]) > 1 else 1.0
+                if text and confidence >= 0.3:
+                    lines.append(text)
+        return "\n".join(lines)
+
+    def _paddle_ocr_engine(self):
+        if getattr(self, "_paddle_ocr", None) is not None:
+            return self._paddle_ocr
+        paddleocr = import_optional(
+            "paddleocr",
+            feature="scanned PDF OCR",
+            extra="doc-ppt",
+            dependency="paddleocr",
+        )
+        self._paddle_ocr = paddleocr.PaddleOCR(use_angle_cls=True, lang="ch", show_log=False, use_gpu=False)
+        return self._paddle_ocr
+
+    @staticmethod
+    def _page_spans(pages: List[str]) -> List[tuple]:
+        """每一页在合并正文中的起止位置。页与页之间隔两个换行。"""
+        spans = []
+        cursor = 0
+        for index, page in enumerate(pages, start=1):
+            spans.append((index, cursor, cursor + len(page)))
+            cursor += len(page) + 2
+        return spans
+
+    @staticmethod
+    def _assign_page_metadata(chunks: List[Document], merged: str, spans: List[tuple]) -> None:
+        """按切片在合并正文中的位置回填 page 和 page_end。"""
+        for chunk in chunks:
+            snippet = chunk.page_content.strip()
+            start = merged.find(snippet) if snippet else -1
+            if start < 0 or not spans:
+                page = spans[0][0] if spans else 1
+                chunk.metadata["page"] = page
+                chunk.metadata["page_end"] = page
+                continue
+            end = start + max(len(snippet), 1)
+            covered = [page for page, page_start, page_end in spans if page_end > start and page_start < end]
+            chunk.metadata["page"] = covered[0] if covered else spans[0][0]
+            chunk.metadata["page_end"] = covered[-1] if covered else chunk.metadata["page"]
+
     def process_documents(self, file_path: str) -> List[Document]:
         """完整流程：加载 -> 合并 -> 清洗 -> 切分 -> 标签"""
         # 1. 智能加载 (替代原来的 load_file)
@@ -409,7 +518,9 @@ class IngestionManager:
         file_name = raw_docs[0].metadata.get("file_name", "unknown")
         file_type = raw_docs[0].metadata.get("file_type", "unknown")
         
-        merged_text = "\n\n".join([doc.page_content for doc in raw_docs])
+        parts = [doc.page_content for doc in raw_docs]
+        merged_text = "\n\n".join(parts)
+        page_spans = self._page_spans(parts)
         merged_doc = Document(
             page_content=merged_text,
             metadata={
@@ -461,6 +572,7 @@ class IngestionManager:
         # 6. 去重
         file_key = md5(file_path.encode("utf-8")).hexdigest()
         unique_docs = self._remove_duplicate(split_docs, file_key)
+        self._assign_page_metadata(unique_docs, merged_text, page_spans)
         
         logging.info(f"📊 文档处理完成: {len(raw_docs)} 页 -> {len(unique_docs)} 个 chunks")
         

@@ -12,6 +12,7 @@ from pathlib import Path
 _TARGET_FILTERS = {
     ".docx": "docx:MS Word 2007 XML",
     ".xlsx": "xlsx:Calc Office Open XML",
+    ".pptx": "pptx:Impress MS PowerPoint 2007 XML",
 }
 _DEFAULT_TIMEOUT_SECONDS = 120.0
 
@@ -33,7 +34,7 @@ def soffice_executable() -> str:
     if not found:
         raise OfficeConversionError(
             "解析 .doc/.xls 需要 LibreOffice。"
-            "请安装 libreoffice-writer 与 libreoffice-calc，"
+            "请安装 libreoffice-writer、libreoffice-calc 与 libreoffice-impress，"
             "或设置 AIGILITY_SOFFICE_PATH 指向 soffice。"
         )
     return found

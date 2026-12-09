@@ -59,7 +59,7 @@ jobs:
       - name: Run core tests without optional integrations
         run: >-
           python -m pytest
-          -m "not integration and not optional_timem and not optional_dashscope and not optional_doc_pdf and not optional_doc_word and not optional_doc_excel and not optional_doc_markdown and not optional_rag and not optional_libreoffice"
+          -m "not integration and not optional_timem and not optional_dashscope and not optional_doc_pdf and not optional_doc_word and not optional_doc_excel and not optional_doc_markdown and not optional_doc_ppt and not optional_rag and not optional_libreoffice"
 
   core-artifact:
     name: Core wheel / Python ${{ matrix.python-version }}
@@ -158,7 +158,7 @@ jobs:
           VENV_PATH="$RUNNER_TEMP/aigility-documents"
           python -m venv "$VENV_PATH"
           "$VENV_PATH/bin/python" -m pip install --upgrade pip
-          "$VENV_PATH/bin/python" -m pip install "${WHEELS[0]}[rag,doc-pdf,doc-word,doc-excel,doc-markdown]" pytest pytest-asyncio reportlab
+          "$VENV_PATH/bin/python" -m pip install "${WHEELS[0]}[rag,doc-pdf,doc-word,doc-excel,doc-markdown,doc-ppt]" pytest pytest-asyncio reportlab
           "$VENV_PATH/bin/python" -m pip check
 
       - name: Test document extras outside the source checkout
