@@ -23,6 +23,31 @@ from .._optional import MissingOptionalDependencyError, import_optional
 from .config import IngestionConfig
 from .office_convert import convert_legacy_office
 
+
+def _force_cpu_inference_safe() -> None:
+    """让识别配置忽略打开图优化和 MKLDNN 的请求。"""
+    inference = import_optional(
+        "paddle.inference",
+        feature="scanned PDF OCR",
+        extra="doc-ppt",
+        dependency="paddlepaddle",
+    )
+    config_cls = inference.Config
+    if getattr(config_cls, "_aigility_ir_safe", False):
+        return
+    original_ir = config_cls.switch_ir_optim
+
+    def switch_ir_optim(self, enable=True):
+        return original_ir(self, False)
+
+    def enable_mkldnn(self, *args, **kwargs):
+        return None
+
+    config_cls.switch_ir_optim = switch_ir_optim
+    config_cls.enable_mkldnn = enable_mkldnn
+    config_cls._aigility_ir_safe = True
+
+
 class IngestionManager:
     """通用文档解析与切分管理器"""
 
@@ -33,7 +58,7 @@ class IngestionManager:
         self._ast_checked = False
 
         self.duplicate_cache: Dict[str, set] = {}
-        self.ocr_scanned_pages = False
+        self.ocr_scanned_pages = True
 
     @property
     def splitter(self):
@@ -476,7 +501,15 @@ class IngestionManager:
             extra="doc-ppt",
             dependency="paddleocr",
         )
-        self._paddle_ocr = paddleocr.PaddleOCR(use_angle_cls=True, lang="ch", show_log=False, use_gpu=False)
+        # 2.10 在 utility.py 里写死 switch_ir_optim(True)。无 AVX-512 的 CPU 会在 SelfAttentionFusePass 收到非法指令并退出进程。
+        _force_cpu_inference_safe()
+        self._paddle_ocr = paddleocr.PaddleOCR(
+            use_angle_cls=True,
+            lang="ch",
+            show_log=False,
+            use_gpu=False,
+            enable_mkldnn=False,
+        )
         return self._paddle_ocr
 
     @staticmethod

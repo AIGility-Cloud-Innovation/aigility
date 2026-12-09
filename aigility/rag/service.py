@@ -403,7 +403,7 @@ class RAGService:
         metadata: Optional[Dict[str, Any]] = None,
         scope_filter: Optional[Dict[str, Any]] = None,
         chunk_id_prefix: Optional[str] = None,
-        ocr_scanned_pages: bool = False,
+        ocr_scanned_pages: bool = True,
     ) -> AddFileResult:
             """
             加载文件 -> 智能解析 -> 注入上下文元数据 -> 存入向量库
