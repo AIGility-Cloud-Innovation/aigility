@@ -92,6 +92,29 @@ def _payload_field_key(key: str) -> str:
     return f"metadata.{key}"
 
 
+def _scope_field_conditions(scope_filter: Optional[Dict[str, Any]]):
+    """把租户范围转成 Qdrant 条件。键可以是 user_id 或 metadata.user_id。"""
+    from qdrant_client.models import FieldCondition, MatchValue
+
+    normalized = _normalize_filter_keys(scope_filter) or {}
+    conditions = []
+    for key, value in normalized.items():
+        if value is None:
+            continue
+        conditions.append(
+            FieldCondition(key=_payload_field_key(key), match=MatchValue(value=value))
+        )
+    return conditions
+
+
+def _apply_scope_identity(metadata: Dict[str, Any], scope_filter: Optional[Dict[str, Any]]) -> None:
+    """租户范围最后写入，调用方 metadata 里的同名字段不能盖过它。"""
+    normalized = _normalize_filter_keys(scope_filter) or {}
+    for key, value in normalized.items():
+        if value is not None:
+            metadata[key] = value
+
+
 def _bm25_bucket_key(normalized_filter: Dict[str, Any]) -> Tuple[Tuple[str, str], ...]:
     """租户桶的稳定键。值转成字符串，避免不可哈希类型进不了字典。"""
     return tuple(sorted(
@@ -378,6 +401,9 @@ class RAGService:
         file_path: str,
         auto_build_bm25: bool = True,
         metadata: Optional[Dict[str, Any]] = None,
+        scope_filter: Optional[Dict[str, Any]] = None,
+        chunk_id_prefix: Optional[str] = None,
+        ocr_scanned_pages: bool = False,
     ) -> AddFileResult:
             """
             加载文件 -> 智能解析 -> 注入上下文元数据 -> 存入向量库
@@ -386,8 +412,10 @@ class RAGService:
                 file_path: 文件路径
                 auto_build_bm25: 是否自动构建BM25索引（默认True）
                                  批量添加文件时建议设为False，最后统一调用build_bm25_index()
-                metadata: 可选租户身份字段（如 user_id/kb_id），注入每个 chunk 的 metadata
-                           即 payload.metadata.{key}，供 Qdrant filter 做租户隔离检索
+                metadata: 调用方附加字段，先写入每个切片。
+                scope_filter: 查重、恢复、改名使用的租户范围，如
+                    {"metadata.user_id": ..., "metadata.kb_id": ...}。
+                    传入后只在该范围内认同一份内容；写入时这些字段最后落盘。
 
             Returns:
                 AddFileResult 对象，包含：
@@ -413,6 +441,7 @@ class RAGService:
                 # 检查是否存在相同 file_hash 的文件（包括已删除的）
                 # 如果存在，恢复并更新元数据；否则添加新文件
                 existing_with_same_hash = None
+                qdrant_lookup_done = False
 
                 # 使用Qdrant client直接查询（更可靠）
                 if self.config.vector_store.provider == "qdrant":
@@ -422,15 +451,14 @@ class RAGService:
                         client = self.vector_store.client
                         collection_name = self.vector_store.collection_name
 
+                        hash_condition = FieldCondition(
+                            key="metadata.file_hash",
+                            match=MatchValue(value=file_hash),
+                        )
                         points, _ = client.scroll(
                             collection_name=collection_name,
                             scroll_filter=Filter(
-                                must=[
-                                    FieldCondition(
-                                        key="metadata.file_hash",
-                                        match=MatchValue(value=file_hash)
-                                    )
-                                ]
+                                must=[hash_condition, *_scope_field_conditions(scope_filter)]
                             ),
                             limit=1,
                             with_payload=True
@@ -443,24 +471,25 @@ class RAGService:
                                 "metadatas": [p.payload.get("metadata", {}) for p in points]
                             }
                             logging.info(f"🔍 检测到相同file_hash的文件: {file_hash}")
+                        qdrant_lookup_done = True
 
                     except Exception as e:
                         logging.warning(f"⚠️ 查询file_hash失败: {e}，使用原有方法")
 
-                # 如果不是Qdrant或查询失败，使用原有方法
-                if not existing_with_same_hash and hasattr(self.vector_store, "get"):
+                # Qdrant 查空就表示这个范围内没有同内容文件，不再走不带范围的后备查询。
+                if not qdrant_lookup_done and not existing_with_same_hash and hasattr(self.vector_store, "get"):
                     vector_store_type = self.config.vector_store.provider
 
+                    where = {"file_hash": file_hash}
+                    where.update(_normalize_filter_keys(scope_filter) or {})
                     if vector_store_type == "chroma":
-                        # Chroma: 查找所有相同 file_hash 的文件
                         existing_with_same_hash = self.vector_store.get(
-                            where={"file_hash": file_hash},
+                            where=where,
                             limit=1
                         )
                     else:
-                        # 其他向量库
                         existing_with_same_hash = self.vector_store.get(
-                            where={"file_hash": file_hash},
+                            where=where,
                             limit=1
                         )
 
@@ -477,15 +506,19 @@ class RAGService:
                     if is_deleted:
                         # 文件已删除：恢复文件并更新文件名
                         logging.info(f"♻️ 检测到相同内容的已删除文件，恢复中: {doc_name} (hash: {file_hash[:16]}...)")
-                        success = self.restore_document(file_hash=file_hash)
+                        success = self.restore_document(
+                            file_hash=file_hash,
+                            filter=scope_filter,
+                        )
 
                         if success:
                             # 更新文件名为新上传的文件名
                             logging.info(f"📝 更新文件名: {doc_name}")
                             try:
                                 self._update_chunks_metadata(
-                                    file_hash=file_hash,
-                                    metadata_update={"file_name": doc_name}
+                                    filter_dict={"file_hash": file_hash},
+                                    updates={"file_name": doc_name, "source_file": doc_name},
+                                    tenant_filter=scope_filter,
                                 )
                             except Exception as e:
                                 logging.warning(f"⚠️ 更新文件名失败: {e}")
@@ -507,6 +540,7 @@ class RAGService:
                         )
 
                 logging.info(f"📄 Processing file: {doc_name}")
+                self.ingestion.ocr_scanned_pages = bool(ocr_scanned_pages)
                 chunks = self.ingestion.process_documents(file_path)
 
                 if not chunks:
@@ -520,6 +554,7 @@ class RAGService:
                 # ========================================================
                 total_chunks = len(chunks)
                 created_at = datetime.now(timezone.utc).isoformat()
+                id_prefix = chunk_id_prefix or file_hash
 
                 # 单全局 collection 方案：注入租户身份字段到 chunk.metadata
                 # （落库后即 payload.metadata.{key}，配合 search(filter=...) 做隔离检索）
@@ -536,14 +571,14 @@ class RAGService:
                         chunk.metadata["file_hash"] = file_hash
                         chunk.metadata["file_name"] = doc_name
                         chunk.metadata["source_file"] = doc_name
-                        chunk.metadata["chunk_id"] = f"{file_hash}_c{i:04d}"
+                        chunk.metadata["chunk_id"] = f"{id_prefix}_c{i:04d}"
                         chunk.metadata["chunk_index"] = i
                         chunk.metadata["total_chunks"] = total_chunks
                         chunk.metadata["is_deleted"] = False
                         chunk.metadata["created_at"] = created_at
                         # 注入真实的 parent_chunk_id（splitter 不知道 file_hash）
                         parent_idx = chunk.metadata.get("parent_index", 0)
-                        chunk.metadata["parent_chunk_id"] = f"{file_hash}_p{parent_idx:04d}"
+                        chunk.metadata["parent_chunk_id"] = f"{id_prefix}_p{parent_idx:04d}"
                 else:
                     # Legacy: 注入 prev/next buffer
                     CONTEXT_BUFFER_SIZE = 250
@@ -551,7 +586,7 @@ class RAGService:
                         chunk.metadata["file_hash"] = file_hash
                         chunk.metadata["file_name"] = doc_name
                         chunk.metadata["source_file"] = doc_name
-                        chunk.metadata["chunk_id"] = f"{file_hash}_c{i:04d}"
+                        chunk.metadata["chunk_id"] = f"{id_prefix}_c{i:04d}"
                         chunk.metadata["chunk_index"] = i
                         chunk.metadata["total_chunks"] = total_chunks
                         chunk.metadata["is_deleted"] = False
@@ -568,6 +603,9 @@ class RAGService:
                             chunk.metadata["next_buffer"] = next_text[:CONTEXT_BUFFER_SIZE]
                         else:
                             chunk.metadata["next_buffer"] = ""
+
+                for chunk in chunks:
+                    _apply_scope_identity(chunk.metadata, scope_filter)
 
                 doc_meta = self._generate_meta_from_chunks(chunks, doc_name)
 
@@ -591,10 +629,13 @@ class RAGService:
                 # 无租户字段时无法定位桶，丢掉本服务上的全部索引。
                 if auto_build_bm25:
                     try:
-                        if metadata and metadata.get("user_id") and metadata.get("kb_id"):
+                        scope_identity = _normalize_filter_keys(scope_filter) or {}
+                        tenant_user = scope_identity.get("user_id") or (metadata or {}).get("user_id")
+                        tenant_kb = scope_identity.get("kb_id") or (metadata or {}).get("kb_id")
+                        if tenant_user and tenant_kb:
                             self._invalidate_bm25({
-                                "user_id": metadata["user_id"],
-                                "kb_id": metadata["kb_id"],
+                                "user_id": tenant_user,
+                                "kb_id": tenant_kb,
                             })
                         else:
                             self._invalidate_bm25()
@@ -614,12 +655,27 @@ class RAGService:
             except Exception as e:
                 logging.error(f"❌ Error adding file {file_path}: {str(e)}")
                 raise e
+    @staticmethod
+    def _stamp_scores(docs, score_type: str, scores) -> None:
+        """把本次排序分写回切片。没有现成分时用名次，保证结果非 0 且从高到低。"""
+        for index, doc in enumerate(docs):
+            meta = getattr(doc, "metadata", None)
+            if not isinstance(meta, dict):
+                continue
+            if scores is not None and index < len(scores) and scores[index] is not None:
+                value = float(scores[index])
+            else:
+                value = 1.0 / (1 + index)
+            meta["score"] = value
+            meta["score_type"] = score_type
+
     def search(
         self,
         query: str,
         expand_context: bool = True,
         enable_keyword_boost: bool = True,
         filter: Optional[Dict[str, Any]] = None,
+        top_k: Optional[int] = None,
     ) -> SearchResult:
         """
         检索并融合上下文（使用BM25混合检索）
@@ -664,7 +720,8 @@ class RAGService:
                 semantic_weight=semantic_weight,
                 bm25_weight=bm25_weight,
                 expand_context=expand_context,
-                filter=filter
+                filter=filter,
+                top_k=top_k,
             )
             self._total_usage += result.usage
             self._notify_usage(result.usage)
@@ -673,7 +730,9 @@ class RAGService:
         except Exception as e:
             logging.error(f"❌ Search failed: {str(e)}")
             # 降级策略：使用纯语义检索
-            docs = self._search_with_filter(query, k=self.config.search_top_k, filter=filter)
+            limit = top_k if top_k is not None else self.config.search_top_k
+            docs = self._search_with_filter(query, k=limit, filter=filter)
+            self._stamp_scores(docs, "vector", None)
             content = self._format_search_results(docs, expand_context)
             fallback_usage = UsageStats(
                 embedding=self._embedding_wrapper.last_usage or TokenUsage()
@@ -1461,6 +1520,7 @@ class RAGService:
         bm25_weight: float = 0.4,
         expand_context: bool = True,
         filter: Optional[Dict[str, Any]] = None,
+        top_k: Optional[int] = None,
     ) -> SearchResult:
         """
         BM25混合检索：结合语义检索和关键词检索
@@ -1487,6 +1547,7 @@ class RAGService:
             >>> print(result.usage.embedding.total_tokens)
         """
         search_usage = UsageStats()
+        limit = top_k if top_k is not None else self.config.search_top_k
 
         try:
             # 有租户 filter 时只建该知识库的桶，不建整库索引。
@@ -1499,18 +1560,19 @@ class RAGService:
 
             # 1. 语义检索
             semantic_docs = self._search_with_filter(
-                query, k=self.config.search_top_k * 3, filter=filter
+                query, k=limit * 3, filter=filter
             )
             if self._embedding_wrapper.last_usage:
                 search_usage.embedding = search_usage.embedding + self._embedding_wrapper.last_usage
                 self._embedding_wrapper.reset_usage()
 
             # 2. BM25检索（与语义检索侧一致的租户过滤，防止跨租户泄漏）
-            bm25_results = self._bm25_search(query, top_k=self.config.search_top_k * 3, filter=filter)
+            bm25_results = self._bm25_search(query, top_k=limit * 3, filter=filter)
             if not semantic_docs:
                 if not bm25_results:
                     return SearchResult(content="", documents=[], usage=search_usage)
-                bm25_docs = [doc for doc, _score in bm25_results][:self.config.search_top_k]
+                bm25_docs = [doc for doc, score in bm25_results][:limit]
+                self._stamp_scores(bm25_docs, "bm25", [score for _doc, score in bm25_results[:limit]])
                 content = self._format_search_results(bm25_docs, expand_context)
                 return SearchResult(
                     content=content,
@@ -1521,6 +1583,7 @@ class RAGService:
             if not bm25_results:
                 # BM25无结果，降级到纯语义检索
                 logging.warning("⚠️ BM25检索无结果，使用纯语义检索")
+                self._stamp_scores(semantic_docs, "vector", None)
                 content = self._format_search_results(semantic_docs, expand_context)
                 return SearchResult(
                     content=content,
@@ -1561,13 +1624,14 @@ class RAGService:
             # Small2Big 模式下多取一些 child chunks，避免去重后结果不足
             sample_doc = all_docs_dict.get(sorted_doc_ids[0]) if sorted_doc_ids else None
             is_small2big = sample_doc and sample_doc.metadata.get("parent_chunk_id")
-            fetch_count = self.config.search_top_k * 3 if is_small2big else self.config.search_top_k
+            fetch_count = limit * 3 if is_small2big else limit
             final_docs = [all_docs_dict[doc_id] for doc_id in sorted_doc_ids[:fetch_count]]
+            self._stamp_scores(final_docs, "rrf", [doc_scores[get_doc_id(doc)] for doc in final_docs])
 
             # 4. Rerank 重排序（可选）
             if self._reranker and final_docs:
                 try:
-                    top_n = self.config.rerank.top_n or (self.config.search_top_k * 3 if is_small2big else self.config.search_top_k)
+                    top_n = self.config.rerank.top_n or (limit * 3 if is_small2big else limit)
                     final_docs = self._reranker.rerank_documents(
                         query, final_docs, top_n=top_n
                     )
@@ -1575,6 +1639,11 @@ class RAGService:
                         search_usage.rerank = search_usage.rerank + self._reranker.last_usage
                         self._reranker.reset_usage()
                     logging.info(f"✅ Rerank 完成，保留 {len(final_docs)} 个文档")
+                    for index, doc in enumerate(final_docs):
+                        relevance = doc.metadata.get("relevance_score")
+                        if relevance is not None:
+                            doc.metadata["score"] = float(relevance)
+                            doc.metadata["score_type"] = "rerank"
                 except Exception as e:
                     logging.warning(f"⚠️ Rerank 失败，使用原始排序: {e}")
 
@@ -1594,8 +1663,9 @@ class RAGService:
             logging.error(f"❌ BM25混合检索失败: {e}")
             # 降级到纯语义检索
             semantic_docs = self._search_with_filter(
-                query, k=self.config.search_top_k, filter=filter
+                query, k=limit, filter=filter
             )
+            self._stamp_scores(semantic_docs, "vector", None)
             content = self._format_search_results(semantic_docs, expand_context)
             return SearchResult(
                 content=content,

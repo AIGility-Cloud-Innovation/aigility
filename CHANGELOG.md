@@ -5,6 +5,19 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [2.1.3] - 2026-12-09
+
+### 新增
+
+- 检索可以指定 `top_k`。混合检索把融合分写回切片，并标明 `score_type`。
+- `.pptx` 按页读取文字、表格和讲者备注。`.ppt` 先转成 `.pptx` 再读。切块带回 `page` 和 `page_end`。
+- `add_file` 可以指定片段编号前缀，以及是否对没有文字的 PDF 页做识别。
+
+### 修复
+
+- `RAGService.add_file` 增加 `scope_filter`。传入用户和知识库后，相同内容的查重、恢复和改名只发生在这个范围内。
+- 切片写入时先放调用方附加字段，再写文件哈希和片段编号，最后写 `scope_filter` 里的身份字段。
+
 ## [2.1.2] - 2026-12-08
 
 ### 新增
